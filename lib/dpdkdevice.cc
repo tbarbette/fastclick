@@ -524,7 +524,11 @@ int DPDKDevice::set_mode(
             );
         }
         if (vf_vlan.size() > 0) {
-            if (info.vf_vlan.size() > 0)
+            // A hot-swapped configuration repeats the VF_VLAN of the running one
+            bool same = _is_initialized && vf_vlan.size() == info.vf_vlan.size();
+            for (int i = 0; same && i < vf_vlan.size(); i++)
+                same = vf_vlan[i] == info.vf_vlan[i];
+            if (info.vf_vlan.size() > 0 && !same)
                 return errh->error(
                     "VF_VLAN can only be setted once per device"
                 );
@@ -1073,38 +1077,56 @@ also                ETH_TXQ_FLAGS_NOMULTMEMP
     return 0;
 }
 
+/**
+ * Once the device is initialized (a router is running, and we are being
+ * hot-swapped in), the parameters of the device cannot change anymore. The
+ * new configuration is expected to repeat the same parameters as the running one,
+ * so a value that equals the current one is accepted silently, and a different
+ * one is ignored with a warning, instead of being applied.
+ */
+#define DPDK_INIT_SETTER(field, value, text) \
+    if (_is_initialized) { \
+        if (info.field != value) \
+            click_chatter("Warning: %s of DPDK device %u cannot be changed after initialization (when hot-swapping), the new value is ignored", text, port_id); \
+        return; \
+    } \
+    info.field = value;
+
 void DPDKDevice::set_init_mac(EtherAddress mac) {
-    assert(!_is_initialized);
-    info.init_mac = mac;
+    DPDK_INIT_SETTER(init_mac, mac, "The MAC address")
 }
 
 void DPDKDevice::set_init_mtu(uint16_t mtu) {
-    assert(!_is_initialized);
-    info.init_mtu = mtu;
+    DPDK_INIT_SETTER(init_mtu, mtu, "The MTU")
 }
 
 void DPDKDevice::set_init_reta_size(int reta_size) {
-    assert(!_is_initialized);
-    info.init_reta_size = reta_size;
+    DPDK_INIT_SETTER(init_reta_size, reta_size, "The RSS redirection table size")
 }
 
 void DPDKDevice::set_init_rss_max(int rss_max) {
-    assert(!_is_initialized);
-    info.init_rss = rss_max;
+    DPDK_INIT_SETTER(init_rss, rss_max, "The number of RSS queues")
 }
 
 void DPDKDevice::set_init_fc_mode(FlowControlMode fc) {
-    assert(!_is_initialized);
-    info.init_fc_mode = fc;
+    DPDK_INIT_SETTER(init_fc_mode, fc, "The flow control mode")
 }
 
 void DPDKDevice::set_rx_offload(uint64_t offload) {
-    assert(!_is_initialized);
+    if (_is_initialized) {
+        if (offload & ~info.rx_offload)
+            click_chatter("Warning: Rx offloads of DPDK device %u cannot be changed after initialization (when hot-swapping), the new ones are ignored", port_id);
+        return;
+    }
     info.rx_offload |= offload;
 }
 
 void DPDKDevice::set_tx_offload(uint64_t offload) {
-    assert(!_is_initialized);
+    if (_is_initialized) {
+        if (offload & ~info.tx_offload)
+            click_chatter("Warning: Tx offloads of DPDK device %u cannot be changed after initialization (when hot-swapping), the new ones are ignored", port_id);
+        return;
+    }
     info.tx_offload |= offload;
 }
 

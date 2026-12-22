@@ -52,7 +52,7 @@ CLICK_DECLS
 #define LOAD_UNIT 10
 
 FromDPDKDevice::FromDPDKDevice() :
-    _dev(0), _tco(false), _uco(false), _ipco(false)
+    _dev(0), _hotswapped_away(false), _tco(false), _uco(false), _ipco(false)
 #if HAVE_DPDK_INTERRUPT
     ,_rx_intr(-1)
 #endif
@@ -339,9 +339,23 @@ int FromDPDKDevice::initialize(ErrorHandler *errh)
     return ret;
 }
 
+/**
+ * When hot-swapping, the new element keeps using the device (and its flow rules)
+ * of the old one, which is cleaned up after the new router started.
+ */
+void FromDPDKDevice::take_state(Element *e, ErrorHandler *)
+{
+    FromDPDKDevice *old = dynamic_cast<FromDPDKDevice *>(e);
+    if (old && old->_dev == _dev)
+        old->_hotswapped_away = true;
+}
+
 void FromDPDKDevice::cleanup(CleanupStage)
 {
-    DPDKDevice::cleanup(ErrorHandler::default_handler());
+    // Neither a router that was replaced, nor a router that failed to replace
+    // the running one (it has a hotswap router), owns the device
+    if (!_hotswapped_away && !router()->hotswap_router())
+        DPDKDevice::cleanup(ErrorHandler::default_handler());
     cleanup_tasks();
 }
 

@@ -1,0 +1,58 @@
+%info
+Hotswap two FromDPDKDevice, one of them pinned by a StaticThreadSched and the
+other one using FastClick's automatic thread assignment (issue #429). The
+new configuration replaces both and must end up with the threads and the
+queues the first one had: the elements of the running router must not
+count when the new one divides the threads. Runs on a virtual ring-based
+device, without PCI nor hugepages.
+
+%require
+click-buildtool provides dpdk
+which nc >/dev/null 2>&1
+test ! $TRAVIS
+test ! $NODPDKTEST
+
+%script
+msleep () { click -e "DriverManager(wait ${1}ms)"; }
+hotconfig () { echo "write hotconfig `tr '\n' ' ' < $1`"; }
+
+(while [ ! -f PORT ]; do msleep 1; done &&
+    { hotconfig CONFIG2; msleep 1000; hotconfig CONFIG3; msleep 1000; echo "write stop true"; msleep 500; } |
+    nc localhost `cat PORT` >CSOUT) &
+click --dpdk --no-pci --no-huge -m 128MB --lcores '(0-3)@0' -n 1 --log-level=1 --vdev=eth_ring0 -- -R -p 41900+ CONFIG1 2>ERR | grep -v -E "^(EAL|PMD)"
+wait
+grep -c "hotconfig' OK" CSOUT
+grep "handled by th" ERR
+
+%file CONFIG1
+DPDKInfo(2047);
+StaticThreadSched(fd1 0);
+RatedSource("A", 500, -1) -> ToDPDKDevice(0);
+fd1 :: FromDPDKDevice(0, VERBOSE 3) -> a1 :: Counter -> Discard;
+fd2 :: FromDPDKDevice(0, VERBOSE 3) -> a2 :: Counter -> Discard;
+DriverManager(print >PORT click_driver@@ControlSocket.port, wait 20s, stop);
+
+%file CONFIG2
+StaticThreadSched(fd1 0);
+RatedSource("B", 500, -1) -> ToDPDKDevice(0);
+fd1 :: FromDPDKDevice(0, VERBOSE 3) -> b1 :: Counter -> Discard;
+fd2 :: FromDPDKDevice(0, VERBOSE 3) -> b2 :: Counter -> Discard;
+Script(wait 500ms, print "swapped: rx continues $(gt $(add $(b1.count) $(b2.count)) 0)", wait 20s, stop);
+
+%file CONFIG3
+StaticThreadSched(fd1 0);
+RatedSource("C", 500, -1) -> ToDPDKDevice(0);
+fd1 :: FromDPDKDevice(0, VERBOSE 3) -> c1 :: Counter -> Discard;
+fd2 :: FromDPDKDevice(0, VERBOSE 3) -> c2 :: Counter -> Discard;
+Script(wait 500ms, print "swapped again: rx continues $(gt $(add $(c1.count) $(c2.count)) 0)", wait 20s, stop);
+
+%expect stdout
+swapped: rx continues true
+swapped again: rx continues true
+2
+fd1: Queue 0 handled by th 0
+fd2: Queue 0 handled by th 1
+fd1: Queue 0 handled by th 0
+fd2: Queue 0 handled by th 1
+fd1: Queue 0 handled by th 0
+fd2: Queue 0 handled by th 1

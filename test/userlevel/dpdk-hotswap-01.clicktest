@@ -1,0 +1,54 @@
+%info
+Hotswap a configuration that uses FromDPDKDevice and ToDPDKDevice (issue #429).
+The device is kept open and keeps the queues it was configured with at
+startup: the new configuration only replaces the elements around it. Runs
+on a virtual ring-based device, without PCI nor hugepages.
+
+%require
+click-buildtool provides dpdk
+which nc >/dev/null 2>&1
+test ! $TRAVIS
+test ! $NODPDKTEST
+
+%script
+msleep () { click -e "DriverManager(wait ${1}ms)"; }
+hotconfig () { echo "write hotconfig `tr '\n' ' ' < $1`"; }
+
+(while [ ! -f PORT ]; do msleep 1; done &&
+    { hotconfig CONFIG2; msleep 1000; hotconfig CONFIG3; msleep 1000; hotconfig CONFIG4; msleep 500; echo "write stop true"; msleep 500; } |
+    nc localhost `cat PORT` >CSOUT) &
+click --dpdk --no-pci --no-huge -m 128MB -c 0x3 -n 1 --log-level=1 --vdev=eth_ring0 -- -R -p 41900+ CONFIG1 2>&1 | grep -v -E "^(EAL|PMD)|Initializing DPDK|MAC address|While initializing"
+wait
+grep -v "warning:" CSOUT
+
+%file CONFIG1
+DPDKInfo(2047);
+RatedSource("A", 500, -1) -> ToDPDKDevice(0);
+fd :: FromDPDKDevice(0, MODE rss, PROMISC true, NDESC 256, MAC 00:00:00:00:00:01, TCO true) -> old :: Counter -> Discard;
+DriverManager(print >PORT click_driver@@ControlSocket.port, wait 20s, stop);
+
+%file CONFIG2
+RatedSource("B", 500, -1) -> ToDPDKDevice(0);
+fd :: FromDPDKDevice(0, MODE rss, PROMISC true, NDESC 256, MAC 00:00:00:00:00:01, TCO true) -> new :: Counter -> Discard;
+Script(wait 500ms, print "swapped: rx continues $(gt $(new.count) 0)", wait 20s, stop);
+
+%file CONFIG3
+RatedSource("C", 500, -1) -> ToDPDKDevice(0);
+fd :: FromDPDKDevice(0, MODE rss, PROMISC true, NDESC 256, MAC 00:00:00:00:00:01, TCO true) -> new :: Counter -> Discard;
+Script(wait 500ms, print "swapped again: device not reset $(gt $(fd.hw_count) $(new.count))", wait 20s, stop);
+
+%file CONFIG4
+RatedSource("D", 500, -1) -> ToDPDKDevice(0);
+FromDPDKDevice(0, QUEUE 5) -> Discard;
+
+%expect stdout
+swapped: rx continues true
+swapped again: device not reset true
+Click::ControlSocket/1.{{\d+}}
+200 Write handler 'hotconfig' OK
+200 Write handler 'hotconfig' OK
+520-Write handler 'hotconfig' error:
+520-config:1: While initializing 'FromDPDKDevice@{{\d+}} :: FromDPDKDevice':
+520-  Trying to configure DPDK device after initialization{{.*}}
+520 Router could not be initialized!
+200 Write handler 'stop' OK

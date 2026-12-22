@@ -36,6 +36,14 @@ FromDPDKDevice will open a different RX queue attached to the same port,
 and packets will be dispatched among the FromDPDKDevice elements that
 you can pin to different thread using StaticThreadSched.
 
+Hot-swapping (click -R, then writing the hotconfig handler) is supported
+without stopping the device: the new configuration reuses the running device
+and the RX queues that were configured at startup, so no packet is lost
+because of the device. The new configuration must therefore use the same
+queues, and should repeat the same device parameters (PROMISC, NDESC, MODE,
+MAC...) as the running one: a different value is ignored with a warning. A queue
+that was not configured at startup cannot be added, and the swap fails.
+
 Arguments:
 
 =over 8
@@ -416,6 +424,7 @@ public:
 
     int configure(Vector<String> &, ErrorHandler *) override CLICK_COLD;
     int initialize(ErrorHandler *) override CLICK_COLD;
+    void take_state(Element *, ErrorHandler *) override CLICK_COLD;
     void add_handlers() override CLICK_COLD;
     void cleanup(CleanupStage) override CLICK_COLD;
     bool run_task(Task *) override;
@@ -467,6 +476,7 @@ protected:
     };
     per_thread<FDState> _fdstate;
 #endif
+    bool _hotswapped_away; //The device now belongs to the router that replaced ours
     bool _set_timestamp;
     bool _tco;
     bool _uco;
