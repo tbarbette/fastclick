@@ -22,26 +22,25 @@
 
 CLICK_DECLS
 
-int QueueDevice::n_initialized = 0;
-int QueueDevice::n_elements = 0;
-int QueueDevice::n_inputs = 0;
-
-//Number of nodes using automatic thread assignment
-int QueueDevice::use_nodes = 0;
-Vector<int> QueueDevice::inputs_count = Vector<int>();
-Vector<int> QueueDevice::shared_offset = Vector<int>();
-
 QueueDevice::QueueDevice() :
     _minqueues(0),_maxqueues(128), _burst(0),
     _q_infos(), usable_threads(),
     queue_per_threads(1), queue_share(1), ndesc(0), allow_nonexistent(false),
     _maxthreads(-1), _minthreads(0), firstqueue(-1), lastqueue(-1), n_queues(-1),
-    thread_share(1), _thread_state(), _this_node(0), _active(true) {
+    thread_share(1), _thread_state(), _this_node(0), _active(true),
+    _shared(0) {
     _verbose = 1;
 }
 
-void
-QueueDevice::static_initialize() {
+QueueDevice::~QueueDevice() {
+    if (_shared && --_shared->refs == 0) {
+        router()->set_attachment("QueueDevice", 0);
+        delete _shared;
+    }
+}
+
+QueueDevice::Shared::Shared() :
+    n_initialized(0), n_elements(0), use_nodes(0), refs(0) {
 #if HAVE_NUMA
     int num_nodes = Numa::get_max_numas();
     if (num_nodes < 1)
@@ -53,6 +52,27 @@ QueueDevice::static_initialize() {
     inputs_count.resize(num_nodes);
     inputs_count.fill(0);
     shared_offset.fill(0);
+}
+
+/**
+ * The state shared with the other QueueDevice elements of this router, created
+ * by the first one that asks for it.
+ */
+QueueDevice::Shared &QueueDevice::shared() {
+    if (!_shared) {
+        _shared = static_cast<Shared *>(router()->attachment("QueueDevice"));
+        if (!_shared) {
+            _shared = new Shared;
+            router()->set_attachment("QueueDevice", _shared);
+        }
+        _shared->refs++;
+    }
+    return *_shared;
+}
+
+void
+QueueDevice::static_initialize() {
+    //The state is per router, see Shared
 }
 
 int QueueDevice::parse(Vector<String> &conf, ErrorHandler *errh) {
@@ -67,7 +87,7 @@ int QueueDevice::parse(Vector<String> &conf, ErrorHandler *errh) {
            .consume() < 0)
         return -1;
 
-    n_elements ++;
+    shared().n_elements ++;
 
     return 0;
 }
@@ -193,9 +213,10 @@ int RXQueueDevice::configure_rx(int numa_node, int minqueues, int maxqueues, Err
 #endif
 
     if (_maxthreads == -1 || _threadoffset == -1) {
-        inputs_count[_this_node] ++;
-        if (inputs_count[_this_node] == 1) {
-            use_nodes++;
+        Shared &sh = shared();
+        sh.inputs_count[_this_node] ++;
+        if (sh.inputs_count[_this_node] == 1) {
+            sh.use_nodes++;
         }
     }
 
@@ -246,7 +267,7 @@ int TXQueueDevice::initialize_tx(ErrorHandler * errh) {
             thread_share = n_threads / n_queues;
         }
     }
-    n_initialized++;
+    shared().n_initialized++;
     if (_verbose > 1) {
         if (input_is_push(0))
             click_chatter("%s: %d threads can end up in this output devices. %d queues will be used, so %d queues for %d thread",
@@ -259,6 +280,7 @@ int TXQueueDevice::initialize_tx(ErrorHandler * errh) {
 }
 
 int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
+    Shared &sh = shared();
     int n_threads;
     int cores_in_node;
     int count = 0;
@@ -333,14 +355,14 @@ int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
 
     cores_in_node = usable_threads.weight();
 
-    //click_chatter("_maxthreads %d, cores_in_node %d, nthreads() %d, use_nodes %d, _this_node %d, inputs_count %d",_maxthreads,cores_in_node,master()->nthreads(),use_nodes,_this_node,inputs_count[_this_node]);
+    //click_chatter("_maxthreads %d, cores_in_node %d, nthreads() %d, sh.use_nodes %d, _this_node %d, sh.inputs_count %d",_maxthreads,cores_in_node,master()->nthreads(),sh.use_nodes,_this_node,sh.inputs_count[_this_node]);
     if (_maxthreads == -1) {
-       assert(use_nodes > 0);
+       assert(sh.use_nodes > 0);
        if (_scale_parallel)
            n_threads = cores_in_node;
        else {
-           assert(inputs_count[_this_node] > 0);
-           n_threads = min(cores_in_node,master()->nthreads() / use_nodes) / inputs_count[_this_node];
+           assert(sh.inputs_count[_this_node] > 0);
+           n_threads = min(cores_in_node,master()->nthreads() / sh.use_nodes) / sh.inputs_count[_this_node];
        }
     } else {
        n_threads = min(cores_in_node,_maxthreads);
@@ -354,13 +376,13 @@ int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
             name().c_str());
            usable_threads[0] = 1;
            cores_in_node = 1;
-           if (use_nodes > 1)
-               use_nodes = 1;
+           if (sh.use_nodes > 1)
+               sh.use_nodes = 1;
        }
        if (!_scale_parallel) {
-           if (use_nodes == 0)
-               use_nodes = 1;
-           thread_share = inputs_count[_this_node] / min(cores_in_node,master()->nthreads() / use_nodes);
+           if (sh.use_nodes == 0)
+               sh.use_nodes = 1;
+           thread_share = sh.inputs_count[_this_node] / min(cores_in_node,master()->nthreads() / sh.use_nodes);
        } else
            thread_share = min(cores_in_node,master()->nthreads());
        if (thread_share == 0)
@@ -374,8 +396,8 @@ int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
 
     if (_threadoffset == -1) {
        if (!_scale_parallel) {
-           _threadoffset = shared_offset[_this_node];
-           shared_offset[_this_node] += n_threads;
+           _threadoffset = sh.shared_offset[_this_node];
+           sh.shared_offset[_this_node] += n_threads;
        } else {
             _threadoffset = 0;
        }
@@ -387,7 +409,7 @@ int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
        }
        if (!_scale_parallel) {
            assert(thread_share > 0);
-           _threadoffset = _threadoffset % (inputs_count[_this_node] / thread_share);
+           _threadoffset = _threadoffset % (sh.inputs_count[_this_node] / thread_share);
        }
     } else
        if (n_threads + _threadoffset > master()->nthreads())
@@ -435,7 +457,7 @@ int RXQueueDevice::initialize_rx(ErrorHandler *errh) {
         }
 
     end:
-        n_initialized++;
+        shared().n_initialized++;
         return 0;
 }
 

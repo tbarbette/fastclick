@@ -22,6 +22,7 @@ class QueueDevice : public BatchElement {
 public:
 
     QueueDevice() CLICK_COLD;
+    ~QueueDevice() CLICK_COLD;
 
     const char *class_name() const		{ return "QueueDevice"; }
 
@@ -99,14 +100,26 @@ protected:
     //Verbosity level
     int _verbose;
 
-    static int n_initialized; //Number of total elements configured
-    static int n_elements; //Number of total elements heriting from QueueDevice
-    static int n_inputs; //Number of total input
-    static int use_nodes; //Number of numa nodes used
+    /**
+     * What the QueueDevice elements of a router share to divide the threads
+     * and the queues among themselves while the router is configured. It
+     * belongs to the router, not to the process: when hot-swapping, the new
+     * router must assign threads as if it was the only one, or it would count
+     * the elements of the running one and end up with different threads.
+     */
+    struct Shared {
+        Shared() CLICK_COLD;
 
-    static Vector<int> inputs_count; //Number of inputs per numa node
+        int n_initialized; //Number of total elements configured
+        int n_elements; //Number of total elements heriting from QueueDevice
+        int use_nodes; //Number of numa nodes used
+        int refs; //Number of QueueDevice elements using this
+        Vector<int> inputs_count; //Number of inputs per numa node
+        Vector<int> shared_offset; //Thread offset for each node
+    };
 
-    static Vector<int> shared_offset; //Thread offset for each node
+    Shared *_shared;
+    Shared &shared();
 
     /**
      * Attempt to take the per-queue lock
@@ -177,7 +190,7 @@ protected:
 
 
     bool all_initialized() {
-        return n_elements == n_initialized;
+        return shared().n_elements == shared().n_initialized;
     }
 
     int initialize_tasks(bool schedule, ErrorHandler *errh, TaskCallback hook = 0);
